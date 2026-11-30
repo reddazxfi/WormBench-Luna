@@ -63,8 +63,12 @@ import {
   type ModCheckReport,
 } from './services/luaCompiler';
 import { mergeDiagnostics, countSeverities } from './services/diagnostics';
-import { openModFolder, saveModFile, saveFileAs, cleanFolderPath, loadFolderFromPath, isDesktop, baseName, listModEntries, createModFolder, pickStartupFile, isLuaFile, officialModLocation, planOfficialMove, commitOfficialMove, type OpenedFolder, type NewModSpec } from './services/modFolder';
-import { OfficialLibraryModal, type OfficialLibraryPrompt } from './components/OfficialLibraryModal';
+import { openModFolder, saveModFile, saveFileAs, cleanFolderPath, loadFolderFromPath, isDesktop, baseName, listModEntries, createModFolder, pickStartupFile, isLuaFile, officialModLocation, planOfficialMove, commitOfficialMove, copyOfficialIds, type OpenedFolder, type NewModSpec } from './services/modFolder';
+import {
+  OfficialLibraryModal,
+  type OfficialLibraryChoice,
+  type OfficialLibraryPrompt,
+} from './components/OfficialLibraryModal';
 import { buildWorkspaceModel, openMode } from './services/workspaceTree';
 import type { WorkspaceModel } from './services/workspaceTree';
 import {
@@ -259,7 +263,7 @@ const [savedFiles, setSavedFiles] = useState<Record<string, string>>(() => {
    * prompt a new render identity for no benefit.
    */
   const [officialPrompt, setOfficialPrompt] = useState<OfficialLibraryPrompt | null>(null);
-  const officialPromptResolver = useRef<((ok: boolean) => void) | null>(null);
+  const officialPromptResolver = useRef<((choice: OfficialLibraryChoice) => void) | null>(null);
   // ----- Installed profiles (Phase C) -----
   // `WormBench/Profiles` is derived from the mods folder, not configured
   // separately -- see profilesDirFromModsRoot.
@@ -1195,19 +1199,19 @@ const [savedFiles, setSavedFiles] = useState<Record<string, string>>(() => {
    */
   const askOfficial = useCallback(
     (prompt: OfficialLibraryPrompt) =>
-      new Promise<boolean>((resolve) => {
-        officialPromptResolver.current?.(false);
+      new Promise<OfficialLibraryChoice>((resolve) => {
+        officialPromptResolver.current?.('cancel');
         officialPromptResolver.current = resolve;
         setOfficialPrompt(prompt);
       }),
     []
   );
 
-  const settleOfficial = useCallback((ok: boolean) => {
+  const settleOfficial = useCallback((choice: OfficialLibraryChoice) => {
     const resolve = officialPromptResolver.current;
     officialPromptResolver.current = null;
     setOfficialPrompt(null);
-    resolve?.(ok);
+    resolve?.(choice);
   }, []);
 
   const handleOpenFolder = async () => {
@@ -1243,7 +1247,7 @@ const [savedFiles, setSavedFiles] = useState<Record<string, string>>(() => {
           folderName: official.folderName,
           modId: res.name,
         });
-        if (!proceed) return;
+        if (proceed === 'cancel') return;
       }
       // Which file opens is decided inside applyOpenedFolder, from the
       // manifest's `entry`, so there is nothing left to compute here.
@@ -1410,7 +1414,7 @@ const [savedFiles, setSavedFiles] = useState<Record<string, string>>(() => {
           folderName: mod.folderName,
           modId: mod.id,
         });
-        if (!proceed) return;
+        if (proceed === 'cancel') return;
       }
       setOpeningModPath(mod.path);
       try {
@@ -1505,12 +1509,19 @@ const [savedFiles, setSavedFiles] = useState<Record<string, string>>(() => {
     let root = modFolder.root;
     let folderName = modFolder.name;
     const changed = pending.filter((name) => filesRef.current[name] !== savedFiles[name]);
+    let rewrite: ReturnType<typeof copyOfficialIds> | null = null;
 
     // A save inside the official shelf is moved out first. Doing it before any
     // write means the updater cannot race us between the move and the save, and
     // it keeps the mod a single folder instead of a half-written copy. A no-op
     // Ctrl+S on an untouched official file stays in place: moving a pack because
     // someone pressed the shortcut out of habit would be a nasty surprise.
+    //
+    // Moving alone is not enough: the updater puts the official pack back, so
+    // the copy must stop declaring the same mod/component ids. `copyOfficialIds`
+    // suffixes them (and every reference inside the pack) before anything is
+    // written. The other choice is an explicit in-place save for people who
+    // know the update will replace the shelf.
     if (changed.length > 0 && officialModLocation(root)) {
       let plan;
       try {
@@ -1524,49 +1535,77 @@ const [savedFiles, setSavedFiles] = useState<Record<string, string>>(() => {
         return fileNames;
       }
 
+      const preview = copyOfficialIds(filesRef.current);
       const proceed = await askOfficial({
         kind: 'save',
         folderName: plan.folderName,
         targetRoot: plan.targetRoot,
         renamed: plan.renamed,
+        copyId: preview.copyId,
+        idCount: preview.idCount,
       });
-      if (!proceed) {
+      if (proceed === 'cancel') {
         addLog('Save cancelled. Nothing was moved out of wf-lib, and nothing was written.', 'warn');
         return fileNames;
       }
 
-      try {
-        await commitOfficialMove(plan);
-        root = plan.targetRoot;
-        folderName = baseName(root);
-        setModFolder({ name: folderName, root });
+      if (proceed === 'in-place') {
         addLog(
-          `Moved "wf-lib/${plan.folderName}" to "${root}" so the next update cannot wipe it.`,
-          'success'
+          `Saving inside "wf-lib/${plan.folderName}" anyway. The next update can replace this folder.`,
+          'warn'
         );
-        // The tile in the mods list must now point at the new copy, not the
-        // official one the user just left.
-        void refreshMods();
-      } catch (e: any) {
-        addLog(`Could not move the mod out of wf-lib: ${e?.message ?? String(e)}`, 'error');
-        return fileNames;
+      } else {
+        try {
+          await commitOfficialMove(plan);
+          root = plan.targetRoot;
+          folderName = baseName(root);
+          setModFolder({ name: folderName, root });
+          rewrite = copyOfficialIds(filesRef.current);
+          addLog(
+            `Moved "wf-lib/${plan.folderName}" to "${root}" and suffixed ${rewrite.idCount} id${
+              rewrite.idCount === 1 ? '' : 's'
+            } with _copy.`,
+            'success'
+          );
+          // The tile in the mods list must now point at the new copy, not the
+          // official one the user just left.
+          void refreshMods();
+        } catch (e: any) {
+          addLog(`Could not move the mod out of wf-lib: ${e?.message ?? String(e)}`, 'error');
+          return fileNames;
+        }
       }
     }
 
     const failed: string[] = [];
     let savedCount = 0;
     const nextSaved = { ...savedFiles };
-    for (const name of pending) {
-      const content = filesRef.current[name];
+    const written = new Set<string>();
+    // A renamed id can appear in files that were not dirty, so the copy saves
+    // both the user's edits and every file the rewrite touched.
+    const writes = Array.from(new Set([...pending, ...(rewrite?.changedFiles ?? [])]));
+    for (const name of writes) {
+      const content = rewrite ? (rewrite.files[name] ?? filesRef.current[name]) : filesRef.current[name];
       if (content === undefined) continue;
       try {
         await saveModFile(root, name, content);
         nextSaved[name] = content;
+        written.add(name);
         savedCount++;
       } catch (e: any) {
         failed.push(name);
         addLog(`Failed to save ${name}: ${e?.message ?? String(e)}`, 'error');
       }
+    }
+    if (rewrite) {
+      setFiles((prev) => {
+        const next = { ...prev };
+        for (const name of rewrite!.changedFiles) {
+          const content = rewrite!.files[name];
+          if (content !== undefined && written.has(name)) next[name] = content;
+        }
+        return next;
+      });
     }
     setSavedFiles(nextSaved);
     if (savedCount > 0) {
@@ -2499,8 +2538,9 @@ const [savedFiles, setSavedFiles] = useState<Record<string, string>>(() => {
       <OfficialLibraryModal
         prompt={officialPrompt}
         isLight={isLight}
-        onConfirm={() => settleOfficial(true)}
-        onCancel={() => settleOfficial(false)}
+        onConfirm={() => settleOfficial('confirm')}
+        onSaveAnyway={() => settleOfficial('in-place')}
+        onCancel={() => settleOfficial('cancel')}
       />
 
       {/* Mods-list launch screen. Rendered as a sibling overlay rather than by

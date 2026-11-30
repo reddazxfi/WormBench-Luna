@@ -89,6 +89,7 @@ import {
   listModEntries,
   officialModLocation,
   planOfficialMove,
+  copyOfficialIds,
   isIgnoredModFolder,
   type NewModSpec,
 } from '../modFolder';
@@ -862,6 +863,69 @@ describe('the official wf-lib shelf', () => {
       targetRoot: 'C:\\Mods\\px',
       renamed: false,
     });
+  });
+
+
+  it('suffixes the mod id and every component id, and only whole tokens', () => {
+    const files = {
+      'mod.toml': [
+        'id = "px.ports"',
+        'name = "Project X ports"',
+        'dependencies = ["wf.sdk"]',
+        'replaces = ["px.buffalo"]',
+        'asset_namespace = "wf-lib/px"',
+        '[[components]]',
+        'id = "px.foo"',
+        'entry = "w.lua"',
+        '[[components]]',
+        'id = "px.foo_bar"',
+        'entry = "w2.lua"',
+        '',
+      ].join('\n'),
+      'w.lua': [
+        'wa.weapons.replace({ weapon = "px.foo" })',
+        'if ctx.id == "px.foo" then end',
+        '-- px.foo_bar_baz, px.foo.baz and xpx.foo must stay intact',
+        '',
+      ].join('\n'),
+      'profiles/a.toml': '[weapon_settings."px.foo"]\n[weapon_settings."px.foo_bar"]\n',
+      'notes.md': 'px.foo is the weapon id',
+    };
+
+    const rewrite = copyOfficialIds(files);
+    expect(rewrite.copyId).toBe('px.ports_copy');
+    expect(rewrite.idCount).toBe(3);
+    expect(rewrite.files['mod.toml']).toContain('id = "px.ports_copy"');
+    expect(rewrite.files['mod.toml']).toContain('id = "px.foo_copy"');
+    expect(rewrite.files['mod.toml']).toContain('id = "px.foo_bar_copy"');
+    expect(rewrite.files['mod.toml']).toContain('dependencies = ["wf.sdk"]');
+    expect(rewrite.files['mod.toml']).toContain('replaces = ["px.buffalo"]');
+    expect(rewrite.files['mod.toml']).toContain('asset_namespace = "wf-lib/px"');
+    expect(rewrite.files['w.lua']).toContain('"px.foo_copy"');
+    expect(rewrite.files['w.lua']).toContain('px.foo.baz');
+    expect(rewrite.files['w.lua']).toContain('xpx.foo');
+    expect(rewrite.files['profiles/a.toml']).toContain('"px.foo_copy"');
+    expect(rewrite.files['profiles/a.toml']).toContain('"px.foo_bar_copy"');
+    expect(rewrite.files['notes.md']).toContain('px.foo_copy');
+    expect(rewrite.changedFiles.sort()).toEqual(['mod.toml', 'notes.md', 'profiles/a.toml', 'w.lua']);
+
+    // The rewritten manifest must still parse as the same bundle.
+    const reparsed = parseModManifest(rewrite.files['mod.toml']);
+    expect(reparsed.id).toBe('px.ports_copy');
+    expect(reparsed.components.map((c) => c.id)).toEqual(['px.foo_copy', 'px.foo_bar_copy']);
+  });
+
+  it('leaves a pack without a manifest or ids alone', () => {
+    const noManifest = { 'rules.lua': 'weapon = "px.foo"\n' };
+    expect(copyOfficialIds(noManifest)).toMatchObject({
+      copyId: null,
+      idCount: 0,
+      changedFiles: [],
+      files: noManifest,
+    });
+
+    const noIds = { 'mod.toml': 'name = "no ids"\n', 'rules.lua': 'x' };
+    expect(copyOfficialIds(noIds)).toMatchObject({ copyId: null, idCount: 0, changedFiles: [] });
   });
 
   it('adds an _edited suffix instead of overwriting an existing copy', async () => {

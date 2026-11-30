@@ -261,6 +261,8 @@ export async function saveModFile(root: string, rel: string, content: string): P
 // inside that managed shelf: it would be erased by the next update. Instead the
 // whole mod folder is moved to its parent Mods/ folder -- the exact shape the
 // engine already reads for ordinary user packs -- and then written there.
+// Its mod and component ids are suffixed with `_copy` on the way out, because
+// the updater will reinstall the original pack with the original ids.
 // ---------------------------------------------------------------------------
 
 export interface OfficialModLocation {
@@ -347,6 +349,75 @@ export async function planOfficialMove(rawRoot: string): Promise<OfficialMovePla
   }
 
   return { ...loc, targetRoot, renamed: targetRoot !== loc.preferredRoot };
+}
+
+export interface OfficialCopyRewrite {
+  /** The mod's new manifest id, e.g. `px.ports_copy`; null when it has no id. */
+  copyId: string | null;
+  /** How many declared ids (the mod plus its components) were suffixed. */
+  idCount: number;
+  /** Files whose text changed because an id was renamed. */
+  changedFiles: string[];
+  /** All files with the rewritten contents; unchanged entries are the originals. */
+  files: Record<string, string>;
+}
+
+/**
+ * Appends `_copy` to a mod's own id and every component id, then applies the
+ * same rename to the whole pack.
+ *
+ * Moving an official pack out of wf-lib is not enough: the updater will put the
+ * original back, and the next launch sees two packs declaring `px.ports` /
+ * `px.double_bazooka` / ... The engine keys components by id, so the duplicate
+ * silently shadows the official one. Suffixing both the declarations and every
+ * reference inside the copied folder (profiles, `ctx.id` checks, weapon strings)
+ * keeps the copy usable while leaving the official namespace alone.
+ *
+ * Only ids declared by this manifest are rewritten, and only as whole tokens:
+ * `dependencies`, `replaces`, and `asset_namespace` may legitimately mention an
+ * id that this pack does not own, and `px.foo` must not match inside
+ * `px.foo_bar`.
+ */
+export function copyOfficialIds(files: Record<string, string>): OfficialCopyRewrite {
+  const tomlKey = Object.keys(files).find((name) => name.toLowerCase() === 'mod.toml');
+  if (!tomlKey) {
+    return { copyId: null, idCount: 0, changedFiles: [], files: { ...files } };
+  }
+
+  const manifest = parseModManifest(files[tomlKey] || '');
+  const declared = [manifest.id, ...manifest.components.map((c) => c.id)].filter(
+    (id): id is string => Boolean(id)
+  );
+  const unique = [...new Set(declared)];
+  if (unique.length === 0) {
+    return { copyId: null, idCount: 0, changedFiles: [], files: { ...files } };
+  }
+
+  // Longest first, so an id that is a prefix of another is renamed as part of
+  // the longer one instead of matching inside it.
+  unique.sort((a, b) => b.length - a.length);
+  const renamed = new Map(unique.map((id) => [id, `${id}_copy`]));
+
+  const out: Record<string, string> = {};
+  const changedFiles: string[] = [];
+  for (const [name, original] of Object.entries(files)) {
+    let next = original;
+    for (const id of unique) {
+      const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      // No lookbehind: older WebViews still run this code.
+      const pattern = new RegExp(`(^|[^A-Za-z0-9_.])${escaped}(?![A-Za-z0-9_.])`, 'g');
+      next = next.replace(pattern, (_match, lead: string) => `${lead}${renamed.get(id)}`);
+    }
+    out[name] = next;
+    if (next !== original) changedFiles.push(name);
+  }
+
+  return {
+    copyId: manifest.id ? `${manifest.id}_copy` : null,
+    idCount: unique.length,
+    changedFiles,
+    files: out,
+  };
 }
 
 /**
